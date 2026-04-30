@@ -54,31 +54,6 @@ static void print_usage(int, char ** argv) {
     printf("\n");
 }
 
-static size_t common_prefix_len(
-    const std::vector<llama_token> & a,
-    const std::vector<llama_token> & b
-) {
-    const size_t n = std::min(a.size(), b.size());
-    size_t i = 0;
-    while (i < n && a[i] == b[i]) {
-        ++i;
-    }
-    return i;
-}
-
-static size_t span_begin_from_common_prefix(size_t common_prefix, size_t n_tokens) {
-    GGML_ASSERT(n_tokens > 0);
-
-    // If one side is a strict prefix of the other, there is no divergent suffix
-    // on that shorter side. Use the final real token instead of inventing pad
-    // tokens or returning an empty span.
-    if (common_prefix >= n_tokens) {
-        return n_tokens - 1;
-    }
-
-    return common_prefix;
-}
-
 //////////////////////////////////////////////////
 
 
@@ -87,7 +62,7 @@ static size_t span_begin_from_common_prefix(size_t common_prefix, size_t n_token
 // Design note:
 // Control-vector training should not require positive and negative examples to
 // have the same token length. We capture each sequence at its native length,
-// pool a real-token span into one vector per layer, then subtract those pooled
+// pool all real tokens into one vector per layer, then subtract those pooled
 // vectors. This avoids padding tokens becoming part of the learned direction.
 struct callback_data {
     ggml_context * ctx_ggml = nullptr;   // holds v_pos, v_neg, v_diff
@@ -95,12 +70,6 @@ struct callback_data {
     int n_layers = 0;
     int n_tokens = 0;
     bool is_eval_pos = true;
-
-    // Span begins are inclusive. The span end is the real sequence length.
-    // In practice these are usually the first divergent token after a shared
-    // prefix, but they may be zero for unpaired/freeform prompt files.
-    size_t pos_span_begin = 0;
-    size_t neg_span_begin = 0;
 
     // each element of the vector correspond to one layer
     std::vector<struct ggml_tensor *> v_pos;  // matrices [n_embd, n_pos_tokens]
@@ -141,24 +110,19 @@ struct callback_data {
 
     struct ggml_tensor * calc_layer_pooled_diff(
         struct ggml_tensor * pos,
-        struct ggml_tensor * neg,
-        size_t pos_begin,
-        size_t neg_begin
+        struct ggml_tensor * neg
     ) {
         GGML_ASSERT(pos->type == GGML_TYPE_F32);
         GGML_ASSERT(neg->type == GGML_TYPE_F32);
         GGML_ASSERT(pos->ne[0] == neg->ne[0]);
         GGML_ASSERT(pos->ne[1] > 0);
         GGML_ASSERT(neg->ne[1] > 0);
-        GGML_ASSERT(pos_begin < (size_t) pos->ne[1]);
-        GGML_ASSERT(neg_begin < (size_t) neg->ne[1]);
-
         const int n_embd = pos->ne[0];
         const int n_pos  = pos->ne[1];
         const int n_neg  = neg->ne[1];
 
-        const float pos_scale = 1.0f / float(n_pos - int(pos_begin));
-        const float neg_scale = 1.0f / float(n_neg - int(neg_begin));
+        const float pos_scale = 1.0f / float(n_pos);
+        const float neg_scale = 1.0f / float(n_neg);
 
         struct ggml_tensor * diff = ggml_new_tensor_2d(ctx_ggml, GGML_TYPE_F32, n_embd, 1);
         ggml_format_name(diff, "pooled_diff_%s", pos->name);
@@ -171,10 +135,10 @@ struct callback_data {
             float pos_sum = 0.0f;
             float neg_sum = 0.0f;
 
-            for (int row = int(pos_begin); row < n_pos; ++row) {
+            for (int row = 0; row < n_pos; ++row) {
                 pos_sum += ggml_get_f32_nd(pos, col, row, 0, 0);
             }
-            for (int row = int(neg_begin); row < n_neg; ++row) {
+            for (int row = 0; row < n_neg; ++row) {
                 neg_sum += ggml_get_f32_nd(neg, col, row, 0, 0);
             }
 
@@ -189,7 +153,7 @@ struct callback_data {
     // Old behavior subtracted full [n_embd, n_tokens] tensors elementwise, which
     // forced equal token lengths and encouraged unsafe padding. New behavior:
     //   1. evaluate pos and neg at their native lengths;
-    //   2. pool a real-token span for each side;
+    //   2. pool all real tokens for each side;
     //   3. subtract pooled vectors;
     //   4. append one row per prompt pair per layer to the training matrix.
     //
@@ -199,7 +163,7 @@ struct callback_data {
         GGML_ASSERT((int) v_pos.size() == n_layers - 1);
 
         for (size_t il = 0; il < v_pos.size(); ++il) {
-            auto diff = calc_layer_pooled_diff(v_pos[il], v_neg[il], pos_span_begin, neg_span_begin);
+            auto diff = calc_layer_pooled_diff(v_pos[il], v_neg[il]);
             v_diff.push_back(diff);
         }
 
@@ -220,8 +184,6 @@ struct callback_data {
         ctx_ggml = nullptr;
         n_tokens = 0;
         is_eval_pos = true;
-        pos_span_begin = 0;
-        neg_span_begin = 0;
     }
 };
 
@@ -335,8 +297,6 @@ struct train_context {
 struct tokenized_prompt {
     std::vector<llama_token> tokens_pos;
     std::vector<llama_token> tokens_neg;
-    size_t pos_span_begin = 0;
-    size_t neg_span_begin = 0;
 
     tokenized_prompt(llama_context * ctx, const std::string & pos, const std::string & neg) {
         const llama_model * model = llama_get_model(ctx);
@@ -349,15 +309,6 @@ struct tokenized_prompt {
         if (tokens_pos.empty() || tokens_neg.empty()) {
             throw std::runtime_error("tokenized positive and negative entries must both be non-empty");
         }
-
-        // Prefer semantic/span alignment over length alignment.
-        // If the pair shares a prompt prefix, compare only the divergent suffixes.
-        // If the strings are entirely different, common_prefix is zero and we pool
-        // each full sequence. If one side is a prefix of the other, use the final
-        // token on the shorter side rather than synthesizing a padding span.
-        const size_t common_prefix = common_prefix_len(tokens_pos, tokens_neg);
-        pos_span_begin = span_begin_from_common_prefix(common_prefix, tokens_pos.size());
-        neg_span_begin = span_begin_from_common_prefix(common_prefix, tokens_neg.size());
     }
 };
 
@@ -515,9 +466,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Pretokenize everything so native lengths and comparison spans are known.
-    // We count actual tokens, not max-padded lengths, because this implementation
-    // intentionally does not pad control-vector examples.
+    // Pretokenize everything so native lengths are known. We count actual tokens,
+    // not max-padded lengths, because this implementation intentionally does not
+    // pad control-vector examples.
     std::vector<tokenized_prompt> tokenized_prompts;
     size_t n_total_tokens = 0;
     for (size_t i = 0; i < ctx_train.positive_entries.size(); ++i) {
@@ -533,17 +484,13 @@ int main(int argc, char ** argv) {
         const tokenized_prompt & t = tokenized_prompts[i];
 
         cb_data.n_layers = n_layers;
-        cb_data.pos_span_begin = t.pos_span_begin;
-        cb_data.neg_span_begin = t.neg_span_begin;
 
-        printf("Evaluating prompt[%d/%d]: \"%s\" - \"%s\" (pos=%d tokens, neg=%d tokens, pos_span_begin=%d, neg_span_begin=%d)\n",
+        printf("Evaluating prompt[%d/%d]: \"%s\" - \"%s\" (pos=%d tokens, neg=%d tokens)\n",
             (int) i + 1, (int) ctx_train.positive_entries.size(),
             tokens_to_str(ctx, t.tokens_pos.cbegin(), t.tokens_pos.cend()).c_str(),
             tokens_to_str(ctx, t.tokens_neg.cbegin(), t.tokens_neg.cend()).c_str(),
             (int) t.tokens_pos.size(),
-            (int) t.tokens_neg.size(),
-            (int) t.pos_span_begin,
-            (int) t.neg_span_begin);
+            (int) t.tokens_neg.size());
 
         cb_data.is_eval_pos = true;
         cb_data.n_tokens = (int) t.tokens_pos.size();
